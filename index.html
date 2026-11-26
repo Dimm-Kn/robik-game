@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Робик ловит детали</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #17122a; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center;
+         font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+  canvas { height: 100vh; height: 100dvh; max-width: 100vw; aspect-ratio: 2 / 3;
+           object-fit: contain; touch-action: none; cursor: pointer;
+           border-radius: 12px; box-shadow: 0 10px 40px rgba(0,0,0,.6); }
+</style>
+</head>
+<body>
+<canvas id="game" width="720" height="1080"></canvas>
+<script>
+(() => {
+  const W = 720, H = 1080, FLOOR = 930;
+  const cv = document.getElementById('game');
+  const ctx = cv.getContext('2d');
+
+  // ---------- графика ----------
+  const img = {};
+  const files = { bg: 'assets/bg.jpg', robot: 'assets/robot.png', battery: 'assets/battery.png',
+                  gear: 'assets/gear.png', bug: 'assets/bug.png' };
+  let loaded = 0;
+  for (const [k, src] of Object.entries(files)) {
+    const im = new Image();
+    im.onload = () => { loaded++; };
+    im.src = src;
+    img[k] = im;
+  }
+
+  // ---------- звук ----------
+  // Музыка сгенерирована в Suno: фоновая петля и джингл конца игры.
+  const music = { bgm: new Audio('assets/bgm.mp3'), over: new Audio('assets/over.mp3'),
+                  song: new Audio('assets/song.mp3') };
+  music.bgm.loop = true; music.bgm.volume = 0.45; music.over.volume = 0.6;
+  music.song.loop = true; music.song.volume = 0.55;
+  // после джингла конца игры звучит «Песенка Робика»
+  music.over.addEventListener('ended', () => { if (state === 'over') playMusic('song'); });
+
+  // Голос Робика: системный синтез речи с обработкой «под робота».
+  const voice = {
+    go: new Audio('assets/voice/go.mp3'), catch1: new Audio('assets/voice/catch1.mp3'),
+    catch2: new Audio('assets/voice/catch2.mp3'), great: new Audio('assets/voice/great.mp3'),
+    oops: new Audio('assets/voice/oops.mp3'), again: new Audio('assets/voice/again.mp3'),
+  };
+  let lastSaid = '';
+  function say(name) {
+    if (muted) return;
+    lastSaid = name;
+    for (const a of Object.values(voice)) a.pause();
+    const a = voice[name];
+    try { a.currentTime = 0; const p = a.play(); if (p) p.catch(() => {}); } catch (e) {}
+  }
+  let muted = false;
+  try { muted = localStorage.getItem('robik_muted') === '1'; } catch (e) {}
+  function playMusic(name) {
+    for (const [k, a] of Object.entries(music)) {
+      if (k !== name) a.pause();
+    }
+    if (!name || muted) return;
+    const a = music[name];
+    try { a.currentTime = 0; const p = a.play(); if (p) p.catch(() => {}); } catch (e) {}
+  }
+  function toggleMute() {
+    muted = !muted;
+    try { localStorage.setItem('robik_muted', muted ? '1' : '0'); } catch (e) {}
+    if (muted) { playMusic(null); for (const a of Object.values(voice)) a.pause(); }
+    else if (state === 'play') playMusic('bgm');
+  }
+
+  let ac = null;
+  function beep(freq, dur, type = 'sine', vol = 0.12, slide = 0) {
+    if (muted) return;
+    try {
+      if (!ac) ac = new (window.AudioContext || window.webkitAudioContext)();
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type; o.frequency.value = freq;
+      if (slide) o.frequency.linearRampToValueAtTime(freq + slide, ac.currentTime + dur);
+      g.gain.value = vol;
+      g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+      o.connect(g); g.connect(ac.destination);
+      o.start(); o.stop(ac.currentTime + dur);
+    } catch (e) { /* без звука */ }
+  }
+
+  // ---------- состояние ----------
+  const KINDS = {
+    battery: { h: 110, points: 1 },
+    gear:    { h: 105, points: 3 },
+    bug:     { h: 115, points: 0 },
+  };
+  const ROBOT_H = 300;
+  let best = 0;
+  try { best = +localStorage.getItem('robik_best') || 0; } catch (e) {}
+
+  let state = 'menu';            // menu | play | over
+  let robot, items, pops, score, lives, time, spawnIn, shake, hurt;
+
+  function reset() {
+    robot = { x: W / 2, target: W / 2, tilt: 0 };
+    items = []; pops = [];
+    score = 0; lives = 3; time = 0; spawnIn = 0.6; shake = 0; hurt = 0;
+  }
+  reset();
+
+  function robotW() { return ROBOT_H * (img.robot.width / img.robot.height || 0.64); }
+
+  function spawn() {
+    const level = Math.min(time / 60, 1);                 // 0..1 за первую минуту
+    const r = Math.random();
+    const kind = r < 0.22 + level * 0.16 ? 'bug' : (r > 0.86 ? 'gear' : 'battery');
+    const k = KINDS[kind], im = img[kind];
+    const w = k.h * (im.width / im.height || 1);
+    items.push({
+      kind, w, h: k.h,
+      x: 50 + w / 2 + Math.random() * (W - 100 - w),
+      y: -k.h,
+      vy: 260 + level * 300 + Math.random() * 90,
+      rot: (Math.random() - 0.5) * 0.5,
+      vr: kind === 'gear' ? 2.2 : (Math.random() - 0.5) * 1.2,
+    });
+    spawnIn = Math.max(0.36, 1.0 - level * 0.55) * (0.7 + Math.random() * 0.6);
+  }
+
+  function gameOver() {
+    state = 'over';
+    if (score > best) { best = score; try { localStorage.setItem('robik_best', best); } catch (e) {} }
+    beep(300, 0.5, 'sawtooth', 0.1, -220);
+    playMusic('over');
+    setTimeout(() => { if (state === 'over') say('again'); }, 900);
+  }
+
+  // ---------- управление ----------
+  const keys = {};
+  addEventListener('keydown', e => {
+    keys[e.code] = true;
+    if ((e.code === 'Space' || e.code === 'Enter') && state !== 'play') start();
+    if (e.code === 'KeyM' && !e.repeat) toggleMute();
+    if (['ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+  });
+  addEventListener('keyup', e => { keys[e.code] = false; });
+
+  function pointerX(e) {
+    const r = cv.getBoundingClientRect();
+    return (e.clientX - r.left) / r.width * W;
+  }
+  const MUTE = { x: W - 52, y: H - 52, r: 34 };
+  cv.addEventListener('pointerdown', e => {
+    const r = cv.getBoundingClientRect();
+    const px = pointerX(e), py = (e.clientY - r.top) / r.height * H;
+    if (Math.hypot(px - MUTE.x, py - MUTE.y) < MUTE.r + 10) { toggleMute(); return; }
+    if (state !== 'play') { start(); return; }
+    robot.target = pointerX(e);
+  });
+  cv.addEventListener('pointermove', e => { if (state === 'play') robot.target = pointerX(e); });
+
+  function start() {
+    if (loaded < Object.keys(files).length) return;
+    reset(); state = 'play';
+    beep(520, 0.12, 'triangle'); setTimeout(() => beep(780, 0.15, 'triangle'), 110);
+    playMusic('bgm');
+    setTimeout(() => say('go'), 250);
+  }
+
+  // ---------- логика ----------
+  function update(dt) {
+    if (state !== 'play') return;
+    time += dt;
+
+    const dir = (keys.ArrowRight || keys.KeyD ? 1 : 0) - (keys.ArrowLeft || keys.KeyA ? 1 : 0);
+    if (dir) robot.target = robot.x + dir * 140;
+    const half = robotW() / 2;
+    robot.target = Math.max(half, Math.min(W - half, robot.target));
+    const dx = robot.target - robot.x;
+    const step = Math.sign(dx) * Math.min(Math.abs(dx), 1100 * dt);
+    robot.x += step;
+    robot.tilt += ((step / dt) / 1100 * 0.12 - robot.tilt) * Math.min(1, dt * 12);
+
+    spawnIn -= dt;
+    if (spawnIn <= 0) spawn();
+
+    // зона корзины: верхняя часть спрайта
+    const top = FLOOR - ROBOT_H;
+    const bx1 = robot.x - half * 0.86, bx2 = robot.x + half * 0.86;
+    const by1 = top + 8, by2 = top + ROBOT_H * 0.22;
+
+    for (const it of items) {
+      const prevBottom = it.y + it.h / 2;
+      it.y += it.vy * dt; it.rot += it.vr * dt;
+      const bottom = it.y + it.h / 2;
+      if (!it.done && bottom >= by1 && prevBottom <= by2 && it.x > bx1 && it.x < bx2) {
+        it.done = true;
+        if (it.kind === 'bug') {
+          lives--; shake = 0.35; hurt = 0.5;
+          pops.push({ x: it.x, y: by1, text: 'Ой!', color: '#ff6b81', t: 0 });
+          beep(160, 0.25, 'square', 0.1, -60);
+          if (lives > 0) say('oops');
+          if (lives <= 0) gameOver();
+        } else {
+          const p = KINDS[it.kind].points;
+          const before = score;
+          score += p;
+          if (Math.floor(score / 15) > Math.floor(before / 15)) say('great');
+          else if (it.kind === 'gear') say(Math.random() < 0.5 ? 'catch1' : 'catch2');
+          pops.push({ x: it.x, y: by1, text: '+' + p, color: it.kind === 'gear' ? '#ffd43b' : '#8ce99a', t: 0 });
+          beep(it.kind === 'gear' ? 880 : 660, 0.1, 'triangle', 0.12, 220);
+        }
+      }
+    }
+    items = items.filter(it => !it.done && it.y - it.h < H);
+    for (const p of pops) { p.t += dt; p.y -= 90 * dt; }
+    pops = pops.filter(p => p.t < 0.8);
+    shake = Math.max(0, shake - dt); hurt = Math.max(0, hurt - dt);
+  }
+
+  // ---------- отрисовка ----------
+  function text(str, x, y, size, color = '#fff', align = 'center') {
+    ctx.font = `800 ${size}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+    ctx.textAlign = align; ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(4, size * 0.16);
+    ctx.strokeStyle = '#1b1440'; ctx.strokeText(str, x, y);
+    ctx.fillStyle = color; ctx.fillText(str, x, y);
+  }
+
+  function sprite(im, x, y, w, h, rot = 0) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+    ctx.drawImage(im, -w / 2, -h / 2, w, h); ctx.restore();
+  }
+
+  function panel(y, h) {
+    ctx.fillStyle = 'rgba(20, 14, 48, .78)';
+    ctx.beginPath(); ctx.roundRect(60, y, W - 120, h, 28); ctx.fill();
+    ctx.strokeStyle = 'rgba(160, 140, 255, .5)'; ctx.lineWidth = 3; ctx.stroke();
+  }
+
+  function draw(now) {
+    ctx.save();
+    if (shake > 0) ctx.translate((Math.random() - 0.5) * 22 * shake / 0.35, (Math.random() - 0.5) * 22 * shake / 0.35);
+    ctx.drawImage(img.bg, 0, 0, W, H);
+
+    for (const it of items) sprite(img[it.kind], it.x, it.y, it.w, it.h, it.rot);
+
+    // робот
+    const rw = robotW();
+    const bob = state === 'play' ? Math.sin(now / 130) * 3 : Math.sin(now / 400) * 6;
+    ctx.fillStyle = 'rgba(0,0,0,.28)';
+    ctx.beginPath(); ctx.ellipse(robot.x, FLOOR - 4, rw * 0.36, 14, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.save();
+    ctx.translate(robot.x, FLOOR + bob); ctx.rotate(robot.tilt);
+    if (hurt > 0 && Math.floor(now / 70) % 2) ctx.globalAlpha = 0.45;
+    ctx.drawImage(img.robot, -rw / 2, -ROBOT_H, rw, ROBOT_H);
+    ctx.restore();
+
+    for (const p of pops) {
+      ctx.globalAlpha = 1 - p.t / 0.8; text(p.text, p.x, p.y, 44, p.color); ctx.globalAlpha = 1;
+    }
+    ctx.restore();
+
+    // счёт и жизни
+    if (state !== 'menu') {
+      text('Счёт: ' + score, 28, 48, 40, '#fff', 'left');
+      for (let i = 0; i < 3; i++) {
+        ctx.globalAlpha = i < lives ? 1 : 0.25;
+        sprite(img.battery, W - 44 - i * 46, 50, 27, 68);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // кнопка звука
+    ctx.fillStyle = 'rgba(20, 14, 48, .7)';
+    ctx.beginPath(); ctx.arc(MUTE.x, MUTE.y, MUTE.r, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(160, 140, 255, .6)'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.moveTo(MUTE.x - 16, MUTE.y - 7); ctx.lineTo(MUTE.x - 7, MUTE.y - 7); ctx.lineTo(MUTE.x + 4, MUTE.y - 16);
+    ctx.lineTo(MUTE.x + 4, MUTE.y + 16); ctx.lineTo(MUTE.x - 7, MUTE.y + 7); ctx.lineTo(MUTE.x - 16, MUTE.y + 7);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = muted ? '#ff6b81' : '#fff'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    ctx.beginPath();
+    if (muted) { ctx.moveTo(MUTE.x + 10, MUTE.y - 8); ctx.lineTo(MUTE.x + 20, MUTE.y + 8);
+                 ctx.moveTo(MUTE.x + 20, MUTE.y - 8); ctx.lineTo(MUTE.x + 10, MUTE.y + 8); }
+    else { ctx.arc(MUTE.x + 4, MUTE.y, 12, -0.8, 0.8); }
+    ctx.stroke();
+
+    if (state === 'menu') {
+      panel(250, 470);
+      text('Робик ловит детали', W / 2, 320, 52, '#ffd43b');
+      sprite(img.battery, 150, 430, 35, 90); text('+1 очко', 200, 430, 34, '#8ce99a', 'left');
+      sprite(img.gear, 430, 430, 80, 80);    text('+3', 490, 430, 34, '#ffd43b', 'left');
+      sprite(img.bug, 150, 540, 90, 86);     text('жук — минус жизнь', 220, 540, 34, '#ff8fa3', 'left');
+      text('Мышь, палец или ← →  ·  M — звук', W / 2, 630, 28, '#cfc8ff');
+      if (Math.floor(now / 500) % 2) text('Нажмите, чтобы начать', W / 2, 685, 34);
+    } else if (state === 'over') {
+      panel(330, 330);
+      text('Игра окончена', W / 2, 400, 56, '#ff8fa3');
+      text('Счёт: ' + score, W / 2, 480, 48);
+      text('Рекорд: ' + best, W / 2, 545, 36, '#ffd43b');
+      if (Math.floor(now / 500) % 2) text('Нажмите, чтобы сыграть ещё', W / 2, 615, 32);
+    }
+  }
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (loaded === Object.keys(files).length) { update(dt); draw(now); }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // для проверки из консоли
+  window.__game = { get state() { return state; }, get score() { return score; }, get lives() { return lives; },
+                    get items() { return items; }, get robot() { return robot; },
+                    get muted() { return muted; }, music, voice,
+                    get lastSaid() { return lastSaid; } };
+})();
+</script>
+</body>
+</html>

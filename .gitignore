@@ -1,0 +1,5 @@
+.DS_Store
+robik_voice_pack.zip
+assets/raw/suno_*.json
+assets/raw/suno_prompt*.txt
+__pycache__/
